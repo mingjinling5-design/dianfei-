@@ -21,7 +21,9 @@ class RestoreTests(unittest.TestCase):
         self.assertTrue(result['restored'])
         self.assertEqual(result['selection']['roomCode'],'0101')
         self.assertEqual(result['selection']['areaName'],'校区')
-        self.assertEqual(len(result['options']),4)
+        self.assertEqual(result['selection']['buildingName'],'楼栋')
+        self.assertEqual(result['selection']['floorName'],'楼层')
+        self.assertEqual(result['selection']['roomName'],'0101室')
 
     def test_saved_room_is_restored_when_no_binding(self):
         self.responses['queryBind']['rows']=[]
@@ -39,5 +41,19 @@ class RestoreTests(unittest.TestCase):
         self.responses['queryBind']['rows']=[]
         self.responses['queryRoom']['rows']=[]
         self.assertFalse(resolve_room(self.client,{'rooms':[self.room]})['restored'])
+
+    def test_valid_saved_room_is_restored_when_no_binding(self):
+        self.responses['queryBind']['rows']=[]
+        result=resolve_room(self.client,{'rooms':[self.room]})
+        self.assertTrue(result['restored'])
+        self.assertEqual(result['selection']['roomCode'],'0101')
+        self.assertEqual(result['selection']['areaName'],'校区')
+
+    def test_saved_room_wins_over_other_bindings(self):
+        other={**self.fields,'roomCode':'0102'}
+        self.responses['queryBind']['rows']=[other,self.fields]
+        result=resolve_room(self.client,{'rooms':[self.room]})
+        self.assertTrue(result['restored'])
+        self.assertEqual(result['selection']['roomCode'],'0101')
 
 if __name__=='__main__':unittest.main()

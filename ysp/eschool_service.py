@@ -20,20 +20,92 @@ def persist_config(cfg):
     tmp.replace(path)
 
 
+ROOM_KEYS = ('areaId', 'buildingCode', 'floorCode', 'roomCode')
+
+
+def _room_fields(row):
+    """把一行易校园宿舍数据统一成 {areaId,buildingCode,floorCode,roomCode} 字符串。"""
+    return {k: str(row.get(k) or '') for k in ROOM_KEYS}
+
+
+def _saved_rooms(cfg):
+    """把本机保存的 rooms（蛇形命名）换成接口字段（驼峰命名）。"""
+    mapping = {'areaId': 'area_id', 'buildingCode': 'building_code', 'floorCode': 'floor_code', 'roomCode': 'room_code'}
+    return [{k: str(r.get(v) or '') for k, v in mapping.items()} for r in cfg.get('rooms', [])]
+
+
+def _query(client, name, params, field, value):
+    """查询一级宿舍数据并挑出目标行；任何一层失败都退化为空列表而不是抛错。"""
+    try:
+        rows = client.electric(name, params).get('rows', [])
+    except Exception:
+        return []
+    return [r for r in rows if str(r.get(field) or '') == str(value or '')]
+
+
+def _resolve_labels(client, target):
+    """逐级查询校区/楼栋/楼层/房间名；查不到就用编码兜底，保证不返回裸 id。"""
+    area = _query(client, 'queryArea', {'type': 1}, 'id', target['areaId'])
+    area_name = next((str(r.get('areaName') or '') for r in area), '')
+
+    building = _query(client, 'queryBuilding', {'areaId': target['areaId']}, 'buildingCode', target['buildingCode'])
+    building_name = next((str(r.get('buildingName') or '') for r in building), '')
+
+    floor = _query(client, 'queryFloor',
+                   {'areaId': target['areaId'], 'buildingCode': target['buildingCode']},
+                   'floorCode', target['floorCode'])
+    floor_name = next((str(r.get('floorName') or '') for r in floor), '')
+
+    room = _query(client, 'queryRoom',
+                  {'areaId': target['areaId'], 'buildingCode': target['buildingCode'],
+                   'floorCode': target['floorCode']},
+                  'roomCode', target['roomCode'])
+    room_name = next((str(r.get('roomName') or '') for r in room), '')
+
+    return {
+        'areaName': area_name or target['areaId'],
+        'buildingName': building_name or target['buildingCode'],
+        'floorName': floor_name or target['floorCode'],
+        'roomName': room_name or target['roomCode'],
+    }
+
+
+def _room_exists(client, target):
+    """确认这份宿舍在易校园侧真实存在，避免恢复一条已失效的历史配置。"""
+    if not all(target.values()):
+        return False
+    try:
+        rows = client.electric('queryRoom', {k: target[k] for k in ('areaId', 'buildingCode', 'floorCode')}).get('rows', [])
+    except Exception:
+        return False
+    return any(str(r.get('roomCode') or '') == target['roomCode'] for r in rows)
+
+
 def resolve_room(client, cfg):
     """Restore an explicit bound/saved room; never select the first arbitrary room."""
-    keys=('areaId','buildingCode','floorCode','roomCode')
-    saved=[dict(zip(keys,(str(r.get(k) or '') for k in ('area_id','building_code','floor_code','room_code')))) for r in cfg.get('rooms',[])]
-    bound=client.electric('queryBind',{'bindType':1}).get('rows',[])
-    candidates=[r for r in bound if all(str(r.get(k) or '') for k in keys)]
-    candidates=list({tuple(str(r.get(k) or '') for k in keys):r for r in candidates}.values())
-    matched=next((r for r in candidates if {k:str(r.get(k) or '') for k in keys} in saved),None)
-    selected = candidates[0] if len(candidates)==1 else matched
-    target={k:str(selected.get(k) or '') for k in keys} if selected else next((r for r in saved if len(saved)==1),None)
-    if target is None and not candidates and len(saved)==1 and all(saved[0].values()):target=saved[0]
-    if target is None:return {'restored':False,'message':'没有唯一可确认的宿舍，请首次选择并保存；下次登录会自动恢复。'}
-    names={k:str((selected or {}).get(k) or target[keys[i]]) for i,k in enumerate(('areaName','buildingName','floorName','roomName'))}
-    return {'restored':True,'selection':{**target,**names},'message':'已从易校园接口识别宿舍。'}
+    saved = [r for r in _saved_rooms(cfg) if all(r.values())]
+    bound = client.electric('queryBind', {'bindType': 1}).get('rows', [])
+    candidates = [_room_fields(r) for r in bound if all(_room_fields(r).values())]
+    candidates = list({tuple(r[k] for k in ROOM_KEYS): r for r in candidates}.values())
+
+    saved_keys = {tuple(r[k] for k in ROOM_KEYS) for r in saved}
+    matched = next((r for r in candidates if tuple(r[k] for k in ROOM_KEYS) in saved_keys), None)
+
+    # 只有一个绑定宿舍时才自动选它；多个就必须由用户显式确认，不猜。
+    target = candidates[0] if len(candidates) == 1 else matched
+
+    # 没有绑定结果时退回本机历史，但必须先在易校园侧验证它还在。
+    if target is None and not candidates and len(saved) == 1 and _room_exists(client, saved[0]):
+        target = saved[0]
+
+    if target is None:
+        return {'restored': False, 'message': '没有唯一可确认的宿舍，请首次选择并保存；下次登录会自动恢复。'}
+
+    return {
+        'restored': True,
+        'selection': {**target, **_resolve_labels(client, target)},
+        'message': '已从易校园接口识别宿舍。',
+    }
 
 
 def handle(action, body, cfg):
