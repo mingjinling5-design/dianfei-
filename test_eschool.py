@@ -11,6 +11,8 @@ from ysp.app_sign import sign_request
 from ysp.adapters.base import SourceError, build_adapter
 from ysp.adapters.eschool import EschoolAdapter
 from ysp.config import DEFAULTS
+from ysp import db
+from ysp.collect import collect_once
 
 
 def cookie():
@@ -133,6 +135,54 @@ class EschoolTests(unittest.TestCase):
         with patch.object(self.client,'request',side_effect=['https://application.xiaofubao.com/?ymCode=test-only',
             {'success':True,'data':{'schoolCode':'other'}}]):
             with self.assertRaises(SourceError):self.client.authorize()
+
+    def balance_room(self):
+        self.client.state.update(room_key='TEST',school_code='1')
+        return dict(room_key='TEST',label='测试宿舍',school_code='1',area_id='1',
+                    building_code='2',floor_code='3',room_code='4')
+
+    def test_invalid_balance_payloads_raise_source_error(self):
+        room=self.balance_room()
+        responses=[{'success':True},{'data':None},{'data':[]},{'data':{}},
+                   *({'data':{'amount':amount}} for amount in
+                     [None,True,False,[],{},'', 'invalid','NaN','Infinity',10**400])]
+        for response in responses:
+            with self.subTest(response=response), patch('ysp.adapters.eschool.EschoolClient',return_value=self.client), \
+                    patch.object(self.client,'electric',return_value=response):
+                with self.assertRaises(SourceError):EschoolAdapter(DEFAULTS).fetch(room)
+
+    def test_valid_balances_preserve_zero_negative_and_numeric_strings(self):
+        room=self.balance_room()
+        for amount in (0,'0',12.5,' 12.50 ',-2.5,'-2.50'):
+            with self.subTest(amount=amount), patch('ysp.adapters.eschool.EschoolClient',return_value=self.client), \
+                    patch.object(self.client,'electric',return_value={'data':{'amount':amount,'displayRoomName':'测试宿舍'}}):
+                reading=EschoolAdapter(DEFAULTS).fetch(room)
+            self.assertEqual(reading.balance_cny,float(amount))
+            self.assertIsNone(reading.balance_kwh)
+            self.assertEqual(reading.unit,'cny')
+            self.assertEqual(reading.raw['roomName'],'测试宿舍')
+
+    def test_malformed_balance_reports_collection_failure_without_writing_history(self):
+        room=self.balance_room()
+        cfg=copy.deepcopy(DEFAULTS)
+        cfg['source']['type']='eschool'
+        cfg['db']['path']=str(Path(self.tmp.name)/'readings.sqlite3')
+        cfg['collect']['retry']=1
+        cfg['alerts']['enabled']=False
+        connection=db.connect(cfg['db']['path'])
+        self.addCleanup(connection.close)
+        db.upsert_room(connection,room)
+        with patch('ysp.adapters.eschool.EschoolClient',return_value=self.client), \
+                patch.object(self.client,'electric',return_value={'success':True}), \
+                patch('ysp.collect.db.connect',return_value=connection):
+            result=collect_once(cfg,verbose=False,run_alerts=False)
+        connection=db.connect(cfg['db']['path'])
+        self.addCleanup(connection.close)
+        self.assertFalse(result['ok'])
+        self.assertFalse(result['results'][0]['ok'])
+        self.assertIn('余额',result['results'][0]['error'])
+        self.assertEqual(db.count_readings(connection),0)
+        self.assertIsNotNone(db.get_meta(connection,'last_collect'))
 
     def test_network_timeout_is_not_reported_as_certificate_error(self):
         error=self.client.network_error(TimeoutError(),'https://compus.xiaofubao.com','/common/security/token')
